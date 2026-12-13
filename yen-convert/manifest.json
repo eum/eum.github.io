@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "엔화 환산",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "숫자와 통화 단위를 선택한 뒤 우클릭하면 그 금액을 엔화로 환산합니다.",
   "permissions": ["contextMenus", "storage", "scripting", "activeTab"],
   "host_permissions": ["https://cdn.jsdelivr.net/*"],

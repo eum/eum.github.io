@@ -6,7 +6,27 @@ const RATE_URL =
   "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/jpy.min.json";
 
 let ratesPromise = null;
-let menuReady = null;
+let menuQueue = Promise.resolve();
+let menusBuilt = false;
+
+function enqueue(task) {
+  const run = menuQueue.then(task, task);
+  menuQueue = run.then(
+    () => {},
+    () => {},
+  );
+  return run;
+}
+
+function chromeCall(fn) {
+  return new Promise((resolve, reject) => {
+    fn(() => {
+      const error = chrome.runtime.lastError;
+      if (error) reject(new Error(error.message));
+      else resolve();
+    });
+  });
+}
 
 function menuItem(id, title, parentId) {
   return {
@@ -18,40 +38,52 @@ function menuItem(id, title, parentId) {
   };
 }
 
-function createMenuItem(options) {
-  return new Promise((resolve) => {
-    chrome.contextMenus.create(options, () => resolve());
-  });
+async function rebuildMenus() {
+  await chromeCall((done) => chrome.contextMenus.removeAll(done));
+  await chromeCall((done) =>
+    chrome.contextMenus.create(
+      {
+        id: ROOT_ID,
+        title: "엔화로 환산",
+        contexts: ["selection"],
+        visible: false,
+      },
+      done,
+    ),
+  );
+  await chromeCall((done) =>
+    chrome.contextMenus.create(menuItem(RESULT_ID, "계산 중", ROOT_ID), done),
+  );
+  for (const alt of DOLLAR_ALTERNATES) {
+    await chromeCall((done) =>
+      chrome.contextMenus.create(
+        menuItem(`yen-convert-${alt.code}`, alt.label, ROOT_ID),
+        done,
+      ),
+    );
+  }
+  menusBuilt = true;
 }
 
-function setupMenus() {
-  if (menuReady) return menuReady;
-  menuReady = new Promise((resolve) => {
-    chrome.contextMenus.removeAll(() => {
-      resolve();
-    });
-  }).then(async () => {
-    await createMenuItem({
-      id: ROOT_ID,
-      title: "엔화로 환산",
-      contexts: ["selection"],
-      visible: false,
-    });
-    await createMenuItem(menuItem(RESULT_ID, "계산 중", ROOT_ID));
-    for (const alt of DOLLAR_ALTERNATES) {
-      await createMenuItem(menuItem(`yen-convert-${alt.code}`, alt.label, ROOT_ID));
-    }
-  });
-  return menuReady;
+async function ensureMenus() {
+  if (menusBuilt) return;
+  try {
+    await chromeCall((done) =>
+      chrome.contextMenus.update(ROOT_ID, { title: "엔화로 환산" }, done),
+    );
+    menusBuilt = true;
+  } catch {
+    await rebuildMenus();
+  }
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  menuReady = null;
-  setupMenus();
-  refreshRates(true);
+  enqueue(async () => {
+    menusBuilt = false;
+    await rebuildMenus();
+    await refreshRates(true);
+  });
 });
-
-setupMenus();
 
 async function refreshRates(force) {
   const stored = await chrome.storage.local.get("yenRates");
@@ -108,11 +140,21 @@ function lineFor(parsed, rates, code, label) {
   return `${shown} → ${formatAmount(yen)}엔`;
 }
 
+async function updateItem(id, props) {
+  await ensureMenus();
+  try {
+    await chromeCall((done) => chrome.contextMenus.update(id, props, done));
+  } catch (error) {
+    if (!/cannot find menu item/i.test(error.message)) throw error;
+    await rebuildMenus();
+    await chromeCall((done) => chrome.contextMenus.update(id, props, done));
+  }
+}
+
 async function updateMenu(text) {
-  await setupMenus();
   const parsed = parseAmount(text || "");
   if (!parsed) {
-    await chrome.contextMenus.update(ROOT_ID, { visible: false });
+    await updateItem(ROOT_ID, { visible: false });
     return;
   }
   let rates = null;
@@ -122,13 +164,13 @@ async function updateMenu(text) {
     rates = null;
   }
   const showAlts = parsed.ambiguousDollar && parsed.code === "usd";
-  await chrome.contextMenus.update(ROOT_ID, { visible: true, title: "엔화로 환산" });
-  await chrome.contextMenus.update(RESULT_ID, {
+  await updateItem(ROOT_ID, { visible: true, title: "엔화로 환산" });
+  await updateItem(RESULT_ID, {
     visible: true,
     title: lineFor(parsed, rates, parsed.code, parsed.label),
   });
   for (const alt of DOLLAR_ALTERNATES) {
-    await chrome.contextMenus.update(`yen-convert-${alt.code}`, {
+    await updateItem(`yen-convert-${alt.code}`, {
       visible: showAlts,
       title: showAlts ? lineFor(parsed, rates, alt.code, alt.label) : alt.label,
     });
@@ -137,7 +179,7 @@ async function updateMenu(text) {
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || message.type !== "selection") return;
-  updateMenu(message.text).then(
+  enqueue(() => updateMenu(message.text)).then(
     () => sendResponse({ ok: true }),
     () => sendResponse({ ok: false }),
   );
