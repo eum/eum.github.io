@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "엔화 환산과 라쿠텐 할부",
+  "version": "1.1.0",
+  "description": "금액 텍스트를 우클릭하면 엔화 환산과 라쿠텐 카드 매장 할부를 보여 줍니다.",
+  "permissions": ["contextMenus", "storage", "scripting", "activeTab"],
+  "host_permissions": ["https://cdn.jsdelivr.net/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "엔화 환산과 라쿠텐 할부",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  }
+}
