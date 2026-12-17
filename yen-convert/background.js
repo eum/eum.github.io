@@ -1,7 +1,8 @@
-importScripts("parse-amount.js");
+importScripts("parse-amount.js", "installment.js");
 
 const ROOT_ID = "yen-convert";
 const RESULT_ID = "yen-convert-result";
+const INSTALL_ROOT_ID = "rakuten-installment";
 const RATE_URL =
   "https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/jpy.min.json";
 
@@ -58,6 +59,25 @@ async function rebuildMenus() {
     await chromeCall((done) =>
       chrome.contextMenus.create(
         menuItem(`yen-convert-${alt.code}`, alt.label, ROOT_ID),
+        done,
+      ),
+    );
+  }
+  await chromeCall((done) =>
+    chrome.contextMenus.create(
+      {
+        id: INSTALL_ROOT_ID,
+        title: "라쿠텐 할부 · 매장",
+        contexts: ["selection"],
+        visible: false,
+      },
+      done,
+    ),
+  );
+  for (const payments of SHOP_PAYMENTS) {
+    await chromeCall((done) =>
+      chrome.contextMenus.create(
+        menuItem(`rakuten-install-${payments}`, `${payments}회`, INSTALL_ROOT_ID),
         done,
       ),
     );
@@ -151,10 +171,27 @@ async function updateItem(id, props) {
   }
 }
 
+function yenAmountOf(parsed, rates) {
+  if (parsed.code === "jpy") return Math.round(parsed.amount);
+  if (!rates) return null;
+  const yen = toYen(parsed.amount, parsed.code, rates.perYen);
+  if (yen === null) return null;
+  return Math.round(yen);
+}
+
+function installmentTitle(plan) {
+  const monthly =
+    plan.payFirstTime === plan.payAfterSecondTime
+      ? `매회 ${formatAmount(plan.payAfterSecondTime)}엔`
+      : `첫 회 ${formatAmount(plan.payFirstTime)}엔`;
+  return `${plan.payments}회 · 수수료 ${formatAmount(plan.feeTotal)}엔 · ${monthly}`;
+}
+
 async function updateMenu(text) {
   const parsed = parseAmount(text || "");
   if (!parsed) {
     await updateItem(ROOT_ID, { visible: false });
+    await updateItem(INSTALL_ROOT_ID, { visible: false });
     return;
   }
   let rates = null;
@@ -173,6 +210,22 @@ async function updateMenu(text) {
     await updateItem(`yen-convert-${alt.code}`, {
       visible: showAlts,
       title: showAlts ? lineFor(parsed, rates, alt.code, alt.label) : alt.label,
+    });
+  }
+
+  const yenAmount = yenAmountOf(parsed, rates);
+  const canInstall = yenAmount !== null && yenAmount >= 500 && yenAmount <= 10000000;
+  const installTitle =
+    parsed.code === "jpy" || yenAmount === null
+      ? "라쿠텐 할부 · 매장"
+      : `라쿠텐 할부 · ${formatAmount(yenAmount)}엔 기준`;
+  await updateItem(INSTALL_ROOT_ID, { visible: canInstall, title: installTitle });
+  if (!canInstall) return;
+  for (const payments of SHOP_PAYMENTS) {
+    const plan = simulateShop(yenAmount, payments);
+    await updateItem(`rakuten-install-${payments}`, {
+      visible: true,
+      title: plan ? installmentTitle(plan) : `${payments}회`,
     });
   }
 }
@@ -214,7 +267,7 @@ function detailFor(parsed, rates, code, label) {
   };
 }
 
-function showYenToast(message, copyText) {
+function showYenToast(message, copyText, copiedNote) {
   const previous = document.getElementById("yen-convert-toast");
   if (previous) previous.remove();
   const host = document.createElement("div");
@@ -243,12 +296,46 @@ function showYenToast(message, copyText) {
   if (copyText) {
     navigator.clipboard?.writeText(copyText).then(
       () => {
-        box.textContent = `${message}\n엔화 금액을 복사했습니다.`;
+        box.textContent = `${message}\n${copiedNote || "엔화 금액을 복사했습니다."}`;
       },
       () => {},
     );
   }
   setTimeout(() => host.remove(), 7000);
+}
+
+function installmentDetail(parsed, rates, payments) {
+  const yenAmount = yenAmountOf(parsed, rates);
+  const plan = yenAmount === null ? null : simulateShop(yenAmount, payments);
+  if (!plan) {
+    return {
+      message: "할부를 계산하지 못했습니다. 500엔 이상 1,000만엔 이하의 금액인지 확인해 주세요.",
+      copyText: "",
+      copiedNote: "",
+    };
+  }
+  const lines = [
+    "라쿠텐 카드 · 매장에서 분할 지정",
+    `${formatAmount(plan.amountYen)}엔 · ${plan.payments}회`,
+    `수수료 ${formatAmount(plan.feeTotal)}엔`,
+    `지불 총액 ${formatAmount(plan.payAmountTotal)}엔`,
+  ];
+  if (plan.payFirstTime === plan.payAfterSecondTime) {
+    lines.push(`매회 ${formatAmount(plan.payAfterSecondTime)}엔`);
+  } else {
+    lines.push(`첫 회 ${formatAmount(plan.payFirstTime)}엔`);
+    lines.push(`2회차부터 ${formatAmount(plan.payAfterSecondTime)}엔`);
+  }
+  lines.push(`실질연율 ${plan.annualRatePercent}% · 100엔당 ${plan.feePer100Yen}엔`);
+  if (parsed.code !== "jpy") {
+    lines.push(`${amountWithUnit(parsed.amount, parsed.label)}을 ${formatAmount(yenAmount)}엔으로 환산한 뒤 계산했습니다.`);
+  }
+  lines.push("참고 금액이며 실제 청구와 다를 수 있습니다.");
+  return {
+    message: lines.join("\n"),
+    copyText: String(plan.payAfterSecondTime),
+    copiedNote: "월 납부액을 복사했습니다.",
+  };
 }
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
@@ -260,18 +347,25 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   } catch {
     rates = null;
   }
-  let code = parsed.code;
-  let label = parsed.label;
-  if (info.menuItemId !== RESULT_ID && String(info.menuItemId).startsWith("yen-convert-")) {
-    code = String(info.menuItemId).replace("yen-convert-", "");
-    label = DOLLAR_ALTERNATES.find((item) => item.code === code)?.label || code.toUpperCase();
+  const menuId = String(info.menuItemId);
+  let detail;
+  if (menuId.startsWith("rakuten-install-")) {
+    detail = installmentDetail(parsed, rates, Number(menuId.replace("rakuten-install-", "")));
+  } else {
+    let code = parsed.code;
+    let label = parsed.label;
+    if (menuId !== RESULT_ID && menuId.startsWith("yen-convert-")) {
+      code = menuId.replace("yen-convert-", "");
+      label = DOLLAR_ALTERNATES.find((item) => item.code === code)?.label || code.toUpperCase();
+    }
+    detail = detailFor(parsed, rates, code, label);
+    detail.copiedNote = "엔화 금액을 복사했습니다.";
   }
-  const detail = detailFor(parsed, rates, code, label);
   try {
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       func: showYenToast,
-      args: [detail.message, detail.copyText],
+      args: [detail.message, detail.copyText, detail.copiedNote || ""],
     });
   } catch {
     // The menu title already shows the amount when the page blocks scripts.
